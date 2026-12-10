@@ -1,0 +1,609 @@
+openapi: 3.1.0
+info:
+  title: Neo Personal Ledger API
+  version: 0.1.0
+  x-contract-status: implemented
+  description: |
+    Contract for the optional cloud sync/report surface of Neo. The Flutter clients
+    operate offline-first by default (see ADR-001); this API is a reserved, optional
+    authority that becomes active only when cloud sync is explicitly enabled.
+    Amounts are integers in minor currency units. Every response carries trace_id.
+servers:
+  - url: http://127.0.0.1:8080
+    description: Local development / replay only
+security:
+  - bearerAuth: []
+tags:
+  - name: parse
+    description: Natural-language to transaction draft
+  - name: reports
+    description: Aggregated read-only views
+  - name: sync
+    description: Manual, idempotent offline change synchronization
+paths:
+  /v1/parse:
+    post:
+      operationId: parseTransactionText
+      summary: Parse natural-language text into a transaction draft
+      description: |
+        Rules-first parser. Produces DRAFT only, never posts a transaction. A low-confidence
+        result contains needs_clarification and must not be auto-committed. Optional LLM
+        fallback is user-enabled and also produces only drafts. `raw_text` logging is
+        suppressed at the logging boundary; only a hash is emitted in telemetry.
+      security:
+        - bearerAuth: []
+      x-idempotency: safe
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ParseRequest'
+      responses:
+        '200':
+          description: Draft created from the supplied text
+          headers:
+            X-Trace-Id:
+              $ref: '#/components/headers/TraceId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ParseResponse'
+              examples:
+                meal:
+                  summary: 吃饭15
+                  value:
+                    trace_id: 11111111-1111-4111-8111-111111111111
+                    draft_id: 22222222-2222-4222-8222-222222222222
+                    type: expense
+                    amount_minor: 1500
+                    currency: CNY
+                    category: food
+                    confidence: 0.96
+                    needs_clarification: []
+                    parser_version: rule-v1
+                    source: rule
+                    raw_text_ref: sha256:9f2c
+                coffee:
+                  summary: 咖啡9.9
+                  value:
+                    trace_id: 11111111-1111-4111-8111-111111111111
+                    draft_id: 33333333-3333-4333-8333-333333333333
+                    type: expense
+                    amount_minor: 990
+                    currency: CNY
+                    category: coffee
+                    confidence: 0.97
+                    needs_clarification: []
+                    parser_version: rule-v1
+                    source: rule
+                    raw_text_ref: sha256:ab12
+        '400':
+          description: Request validation failed
+          headers:
+            X-Trace-Id:
+              $ref: '#/components/headers/TraceId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                emptyText:
+                  summary: Empty text
+                  value:
+                    trace_id: 11111111-1111-4111-8111-111111111111
+                    code: VALIDATION_FAILED
+                    message: text must not be empty
+                    retryable: false
+                    category: input
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/DependencyUnavailable'
+  /v1/reports/summary:
+    get:
+      operationId: getReportSummary
+      summary: Get income/expense/balance totals for a month
+      description: Reads only posted transactions in the given month. Drafts are excluded.
+      security:
+        - bearerAuth: []
+      x-idempotency: safe
+      parameters:
+        - name: month
+          in: query
+          required: true
+          description: Month in YYYY-MM form, interpreted in the client's configured timezone.
+          schema:
+            type: string
+            pattern: '^\d{4}-(0[1-9]|1[0-2])$'
+            example: '2026-06'
+        - name: currency
+          in: query
+          required: false
+          description: Reporting currency filter; omitted means all currencies reported separately.
+          schema:
+            $ref: '#/components/schemas/CurrencyCode'
+      responses:
+        '200':
+          description: Monthly summary
+          headers:
+            X-Trace-Id:
+              $ref: '#/components/headers/TraceId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SummaryReport'
+              examples:
+                success:
+                  value:
+                    trace_id: 11111111-1111-4111-8111-111111111111
+                    month: '2026-06'
+                    income_minor: 800000
+                    expense_minor: 15490
+                    balance_minor: 784510
+                    currency: CNY
+                    posted_only: true
+        '400':
+          description: Invalid query parameter
+          headers:
+            X-Trace-Id:
+              $ref: '#/components/headers/TraceId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                badMonth:
+                  value:
+                    trace_id: 11111111-1111-4111-8111-111111111111
+                    code: VALIDATION_FAILED
+                    message: month must match YYYY-MM
+                    retryable: false
+                    category: input
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /v1/sync/push:
+    post:
+      operationId: pushChanges
+      summary: Push local changes to the cloud authority
+      description: |
+        Idempotent by change_id. A repeated request after an unknown outcome is safe: the client
+        retries the same batch; the server returns the already-accepted result. Conflicting
+        payloads for an existing change_id return 409 with a conflict record.
+      security:
+        - bearerAuth: []
+      x-idempotency: idempotency-key
+      x-unknown-outcome: |
+        Retry the same batch with the same change_ids and Idempotency-Key. The server returns
+        the previously accepted result for duplicates; a 409 indicates a real conflict that
+        requires user resolution.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PushChangesRequest'
+      responses:
+        '200':
+          description: Changes accepted (or duplicate no-op)
+          headers:
+            X-Trace-Id:
+              $ref: '#/components/headers/TraceId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PushChangesResponse'
+              examples:
+                accepted:
+                  value:
+                    trace_id: 11111111-1111-4111-8111-111111111111
+                    accepted:
+                      - change_id: 44444444-4444-4444-8444-444444444444
+                        status: accepted
+                    duplicates: []
+                    cursor: '10'
+        '409':
+          description: "Conflict: same change_id with a different payload"
+          headers:
+            X-Trace-Id:
+              $ref: '#/components/headers/TraceId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                conflict:
+                  value:
+                    trace_id: 11111111-1111-4111-8111-111111111111
+                    code: IDEMPOTENCY_CONFLICT
+                    message: change_id already exists with a different payload
+                    retryable: false
+                    category: conflict
+                    conflict:
+                      change_id: 44444444-4444-4444-8444-444444444444
+                      server_revision: 3
+                      client_revision: 2
+        '400':
+          description: Invalid batch
+          headers:
+            X-Trace-Id:
+              $ref: '#/components/headers/TraceId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                badBatch:
+                  value:
+                    trace_id: 11111111-1111-4111-8111-111111111111
+                    code: VALIDATION_FAILED
+                    message: changes must contain 1 to 500 items
+                    retryable: false
+                    category: input
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /v1/sync/pull:
+    get:
+      operationId: pullChanges
+      summary: Pull cloud changes since a cursor
+      description: |
+        Returns changes after cursor in ascending order. The cloud is a replica authority only
+        when sync is enabled (ADR-001). Pagination is cursor-based; callers pass the returned
+        cursor until `has_more` is false.
+      security:
+        - bearerAuth: []
+      x-idempotency: safe
+      parameters:
+        - name: cursor
+          in: query
+          required: false
+          description: Opaque cursor from a previous response. Omit for the first page.
+          schema:
+            type: string
+            default: ''
+        - name: limit
+          in: query
+          required: false
+          description: Maximum changes per page, bounded by server policy.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 100
+      responses:
+        '200':
+          description: A page of changes
+          headers:
+            X-Trace-Id:
+              $ref: '#/components/headers/TraceId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PullChangesResponse'
+              examples:
+                page:
+                  value:
+                    trace_id: 11111111-1111-4111-8111-111111111111
+                    changes: []
+                    cursor: '10'
+                    has_more: false
+        '400':
+          description: Invalid cursor or limit
+          headers:
+            X-Trace-Id:
+              $ref: '#/components/headers/TraceId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                badLimit:
+                  value:
+                    trace_id: 11111111-1111-4111-8111-111111111111
+                    code: VALIDATION_FAILED
+                    message: limit must be between 1 and 500
+                    retryable: false
+                    category: input
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Short-lived access token. Token lifetime and renewal are OIDC-controlled.
+  headers:
+    TraceId:
+      description: Request trace identifier, generated by the entrypoint.
+      schema:
+        type: string
+        format: uuid
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Client-generated UUID identifying this batch; stable across retries.
+      schema:
+        type: string
+        format: uuid
+  responses:
+    Unauthorized:
+      description: Missing or invalid bearer token
+      headers:
+        X-Trace-Id:
+          $ref: '#/components/headers/TraceId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          examples:
+            invalidToken:
+              value:
+                trace_id: 11111111-1111-4111-8111-111111111111
+                code: UNAUTHENTICATED
+                message: bearer token is missing or invalid
+                retryable: false
+                category: auth
+    DependencyUnavailable:
+      description: A required dependency is unavailable; fail closed, no fake success.
+      headers:
+        X-Trace-Id:
+          $ref: '#/components/headers/TraceId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          examples:
+            parserUnavailable:
+              value:
+                trace_id: 11111111-1111-4111-8111-111111111111
+                code: DEPENDENCY_UNAVAILABLE
+                message: optional parser dependency is unavailable
+                retryable: true
+                category: system
+  schemas:
+    CurrencyCode:
+      type: string
+      pattern: '^[A-Z]{3}$'
+      description: ISO 4217 currency code. Minor-unit exponent is defined by currency metadata, not by this field.
+      example: CNY
+    TraceResponse:
+      type: object
+      required: [trace_id]
+      properties:
+        trace_id:
+          type: string
+          format: uuid
+    ParseRequest:
+      type: object
+      required: [text]
+      properties:
+        text:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: Raw natural-language input; sensitive content is not logged by the server.
+        default_currency:
+          allOf:
+            - $ref: '#/components/schemas/CurrencyCode'
+          description: Optional currency used when the text contains no explicit currency.
+        client_timezone:
+          type: string
+          description: IANA timezone used to resolve relative dates, e.g. Asia/Shanghai.
+        preferred_category:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: Optional client-side category hint from recent user choice.
+    ParseDraft:
+      type: object
+      required: [draft_id, type, amount_minor, currency, confidence, needs_clarification, parser_version, source]
+      properties:
+        draft_id:
+          type: string
+          format: uuid
+        type:
+          type: string
+          enum: [expense, income]
+          description: Transfers are not inferred from short natural input; they use manual entry.
+        amount_minor:
+          type: integer
+          minimum: 1
+          description: Positive integer in the currency's minor unit (CNY 15.00 = 1500; JPY 15 = 15).
+        currency:
+          $ref: '#/components/schemas/CurrencyCode'
+        category:
+          type: string
+          minLength: 1
+          maxLength: 64
+          nullable: true
+          description: Null means the parser could not map a category; absent is never used to mean null.
+        confidence:
+          type: number
+          minimum: 0
+          maximum: 1
+        needs_clarification:
+          type: array
+          items:
+            type: string
+            enum: [amount, currency, category, date, account, direction]
+        parser_version:
+          type: string
+          minLength: 1
+        source:
+          type: string
+          enum: [rule, llm]
+        raw_text_ref:
+          type: string
+          description: Hash or reference to the raw text. Never the raw text itself.
+    ParseResponse:
+      allOf:
+        - $ref: '#/components/schemas/TraceResponse'
+        - type: object
+          required: [draft_id, type, amount_minor, currency, confidence, needs_clarification, parser_version, source]
+          properties:
+            draft_id:
+              type: string
+              format: uuid
+            type:
+              type: string
+              enum: [expense, income]
+            amount_minor:
+              type: integer
+              minimum: 1
+            currency:
+              $ref: '#/components/schemas/CurrencyCode'
+            category:
+              type: string
+              nullable: true
+            confidence:
+              type: number
+              minimum: 0
+              maximum: 1
+            needs_clarification:
+              type: array
+              items:
+                type: string
+            parser_version:
+              type: string
+            source:
+              type: string
+              enum: [rule, llm]
+            raw_text_ref:
+              type: string
+    SummaryReport:
+      allOf:
+        - $ref: '#/components/schemas/TraceResponse'
+        - type: object
+          required: [month, income_minor, expense_minor, balance_minor, currency, posted_only]
+          properties:
+            month:
+              type: string
+              pattern: '^\d{4}-(0[1-9]|1[0-2])$'
+            income_minor:
+              type: integer
+            expense_minor:
+              type: integer
+            balance_minor:
+              type: integer
+            currency:
+              $ref: '#/components/schemas/CurrencyCode'
+            posted_only:
+              type: boolean
+              description: Always true; drafts are excluded from every aggregate.
+    ChangeRecord:
+      type: object
+      required: [change_id, device_id, revision, schema_version, entity_type, entity_id, payload, occurred_at]
+      properties:
+        change_id:
+          type: string
+          format: uuid
+        device_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        revision:
+          type: integer
+          minimum: 1
+        schema_version:
+          type: integer
+          minimum: 1
+        entity_type:
+          type: string
+          enum: [transaction, category, account, preference]
+        entity_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        payload:
+          type: object
+          description: Entity-shaped JSON. Unknown fields are preserved for compatibility.
+          additionalProperties: true
+        occurred_at:
+          type: string
+          format: date-time
+    PushChangesRequest:
+      type: object
+      required: [changes]
+      properties:
+        changes:
+          type: array
+          minItems: 1
+          maxItems: 500
+          items:
+            $ref: '#/components/schemas/ChangeRecord'
+    Acceptance:
+      type: object
+      required: [change_id, status]
+      properties:
+        change_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [accepted, duplicate]
+    PushChangesResponse:
+      allOf:
+        - $ref: '#/components/schemas/TraceResponse'
+        - type: object
+          required: [accepted, duplicates, cursor]
+          properties:
+            accepted:
+              type: array
+              items:
+                $ref: '#/components/schemas/Acceptance'
+            duplicates:
+              type: array
+              items:
+                type: string
+                format: uuid
+            cursor:
+              type: string
+    PullChangesResponse:
+      allOf:
+        - $ref: '#/components/schemas/TraceResponse'
+        - type: object
+          required: [changes, cursor, has_more]
+          properties:
+            changes:
+              type: array
+              items:
+                $ref: '#/components/schemas/ChangeRecord'
+            cursor:
+              type: string
+            has_more:
+              type: boolean
+    ErrorResponse:
+      type: object
+      required: [trace_id, code, message, retryable, category]
+      properties:
+        trace_id:
+          type: string
+          format: uuid
+        code:
+          type: string
+          minLength: 1
+          description: Stable machine-readable error code.
+        message:
+          type: string
+          minLength: 1
+        retryable:
+          type: boolean
+        category:
+          type: string
+          enum: [input, auth, conflict, system]
+        conflict:
+          type: object
+          nullable: true
+          properties:
+            change_id:
+              type: string
+              format: uuid
+            server_revision:
+              type: integer
+            client_revision:
+              type: integer

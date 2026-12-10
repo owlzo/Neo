@@ -1,0 +1,16 @@
+name: sync_server
+description: "Minimal local HTTP server implementing the Neo contract for replay."
+version: 0.1.0
+publish_to: none
+
+environment:
+  sdk: ^3.9.0
+
+dependencies:
+  shelf: any
+  ledger_core:
+    path: ../../packages/ledger_core
+
+dev_dependencies:
+  lints: any
+  test: any

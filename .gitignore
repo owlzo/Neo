@@ -1,0 +1,23 @@
+# Dart / Flutter tooling
+.dart_tool/
+.packages
+.pub-cache/
+build/
+*.dart.js
+*.js.map
+coverage/
+
+# IDE
+.idea/
+.vscode/
+*.iml
+
+# Environment (CONF-2/.env must never be committed)
+.env
+.env.*
+!.env.example
+
+# OS
+Thumbs.db
+Desktop.ini
+.DS_Store
