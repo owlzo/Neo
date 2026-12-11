@@ -1,3 +1,4 @@
+import 'categories.dart';
 import 'money.dart';
 
 /// A transaction draft produced by the parser. Never a posted transaction.
@@ -12,6 +13,10 @@ class TransactionDraft {
   final String parserVersion;
   final String source; // rule | llm
   final String? rawTextRef;
+  /// Resolved relative date, or null when the text had no date word.
+  final String? occurredOn; // YYYY-MM-DD, resolved by caller clock/timezone
+  /// Photo attached to the draft (client-side path/key); never sent in text.
+  final String? attachmentRef;
 
   const TransactionDraft({
     required this.draftId,
@@ -24,7 +29,16 @@ class TransactionDraft {
     required this.parserVersion,
     required this.source,
     this.rawTextRef,
+    this.occurredOn,
+    this.attachmentRef,
   });
+
+  /// Whether the draft can be confirmed without clarification.
+  /// Rules: a positive amount is mandatory; category is optional (defaults to
+  /// 'other' at confirm time). This fixes the over-aggressive low-confidence
+  /// gate reported during manual testing.
+  bool get canConfirm =>
+      amountMinor > 0 && !needsClarification.contains('amount');
 
   Map<String, dynamic> toJson() => {
         'draft_id': draftId,
@@ -37,97 +51,150 @@ class TransactionDraft {
         'parser_version': parserVersion,
         'source': source,
         if (rawTextRef != null) 'raw_text_ref': rawTextRef,
+        if (occurredOn != null) 'occurred_on': occurredOn,
+        if (attachmentRef != null) 'attachment_ref': attachmentRef,
       };
+}
+
+/// Result of resolving a relative date word.
+class ParsedDate {
+  final String? date; // YYYY-MM-DD
+  final String? clarification; // 'date' when ambiguous
+  const ParsedDate(this.date, this.clarification);
 }
 
 /// Rules-first natural-language parser.
 ///
 /// CONTRACT: only ever returns a draft. Zero network, zero cost, offline-safe.
-/// RES-6: low confidence -> needs_clarification, never a guessed post.
+/// RES-6: missing amount -> clarification; never a guessed post.
 /// CONF-6: raw text is never returned; only a hash reference.
 class RuleParser {
-  static const version = 'rule-v1';
+  static const version = 'rule-v2';
 
-  // Controlled alias table. Categories must be known; unknown -> clarification.
-  // ASSUMPTION: alias-to-category is release config for v1 (GOV-3), not user-editable at runtime.
-  static const _aliases = <String, String>{
-    '吃饭': 'food', '饭': 'food', '午餐': 'food', '午饭': 'food',
-    '晚餐': 'food', '晚饭': 'food', '早餐': 'food', '早饭': 'food',
-    '吃饭钱': 'food', '外卖': 'food',
-    '咖啡': 'coffee', '拿铁': 'coffee', '美式': 'coffee', '瑞幸': 'coffee', '星巴克': 'coffee',
-    '打车': 'transport', '地铁': 'transport', '公交': 'transport', 'uber': 'transport', '滴滴': 'transport',
-    '工资': 'salary', '收入': 'salary',
-  };
+  // Direction hints.
+  static const _incomeHints = <String>['工资', '收入', '收到', '进账', '奖金', '报销', '红包入账'];
+  static const _transferHints = <String>['转给', '转账给', '转帐', '还款给'];
 
-  static const _incomeHints = <String>['工资', '收入', '收到', '进账'];
+  // Amount: integer or decimal, with optional CJK/ASCII currency unit.
+  static final _amountRe =
+      RegExp(r'(\d+(?:\.\d+)?)\s*(?:块钱|块|元|刀|美元|rmb|RMB|¥|\$)?');
 
-  // Amount: integer or decimal, also handles CJK 块/元.
-  static final _amountRe = RegExp(r'(\d+(?:\.\d+)?)\s*(?:块|元|块钱)?');
+  final DateTime Function() now;
+  final String Function(DateTime)? formatDate;
 
-  /// Parse [text] into a draft.
-  ///
-  /// [defaultCurrency] is used when no explicit currency symbol is present.
-  /// [draftId] is injected by the caller (entrypoint generates the UUID) to keep
-  /// this kernel deterministic and testable (TRACE-1: trace generated at edge).
+  RuleParser({DateTime Function()? now, this.formatDate})
+      : now = now ?? DateTime.now;
+
   TransactionDraft parse(
     String text, {
     required Currency defaultCurrency,
     required String draftId,
+    String? attachmentRef,
   }) {
     final trimmed = text.trim();
     final clarifications = <String>[];
-    double confidence = 0.95;
 
+    // --- currency: explicit symbol/code overrides default -----------------
+    var currency = defaultCurrency;
+    if (RegExp(r'\$|\bUSD\b', caseSensitive: false).hasMatch(trimmed)) {
+      currency = Currency.usd;
+    } else if (trimmed.contains('¥') || RegExp(r'\bCNY\b|人民币').hasMatch(trimmed)) {
+      currency = Currency.cny;
+    } else if (trimmed.contains('日元') || RegExp(r'\bJPY\b').hasMatch(trimmed)) {
+      currency = Currency.jpy;
+    }
+
+    // --- amount -----------------------------------------------------------
     final amountMatch = _amountRe.firstMatch(trimmed);
     int amountMinor;
     if (amountMatch == null) {
       clarifications.add('amount');
       amountMinor = 0;
-      confidence -= 0.5;
     } else {
-      amountMinor = Money.parse(amountMatch.group(1)!, defaultCurrency).minor;
-      if (amountMinor <= 0) {
+      try {
+        amountMinor = Money.parse(amountMatch.group(1)!, currency).minor;
+      } on FormatException {
         clarifications.add('amount');
-        confidence -= 0.5;
+        amountMinor = 0;
       }
+      if (amountMinor <= 0) clarifications.add('amount');
     }
 
-    // Direction.
+    // --- direction --------------------------------------------------------
     final isIncome = _incomeHints.any(trimmed.contains);
+    final isTransfer = _transferHints.any(trimmed.contains);
     final type = isIncome ? 'income' : 'expense';
+    // Transfers are manual-only per contract; surface as clarification.
+    if (isTransfer) clarifications.add('direction');
 
-    // Category: exact alias substring match.
-    String? category;
-    for (final entry in _aliases.entries) {
-      if (trimmed.contains(entry.key)) {
-        category = entry.value;
-        break;
-      }
-    }
-    if (category == null) {
+    // --- category using the shared catalog --------------------------------
+    final cat = CategoryCatalog.findByKeyword(trimmed);
+    if (cat == null) {
+      // Unknown category is NOT a blocker: client can default to 'other'.
+      // Keep a soft signal only for transparency (no interception).
       clarifications.add('category');
-      confidence -= 0.25;
     }
 
-    // date words are captured for the caller; short inputs default to 'now'.
-    // (Date resolution is intentionally left to the client with its timezone.)
+    // --- date words -------------------------------------------------------
+    final parsedDate = _resolveDate(trimmed);
+    if (parsedDate.clarification != null) {
+      clarifications.add(parsedDate.clarification!);
+    }
+
+    // Confidence: amount is the critical field. If an amount was parsed,
+    // confidence is high even when category/date are unknown.
+    double confidence;
+    if (amountMinor > 0) {
+      confidence = cat != null ? 0.96 : 0.85;
+      if (parsedDate.date != null) confidence = (confidence + 0.02).clamp(0.0, 1.0);
+    } else {
+      confidence = 0.35;
+    }
 
     return TransactionDraft(
       draftId: draftId,
       type: type,
       amountMinor: amountMinor,
-      currency: defaultCurrency,
-      category: category,
-      confidence: confidence.clamp(0.0, 1.0),
+      currency: currency,
+      category: cat?.id,
+      confidence: confidence,
       needsClarification: clarifications,
       parserVersion: version,
       source: 'rule',
       rawTextRef: 'sha256:${_hash(trimmed)}',
+      occurredOn: parsedDate.date,
+      attachmentRef: attachmentRef,
     );
   }
 
-  /// Deterministic non-crypto short hash for a privacy-safe reference.
-  /// CONF-6: raw text never leaves the device in logs or responses.
+  /// Resolve simple relative dates against [now].
+  /// `# ASSUMPTION: relative dates use the injected clock; the client passes a
+  /// clock in the device timezone (K-2).`
+  ParsedDate _resolveDate(String text) {
+    final base = now();
+    String fmt(DateTime d) => formatDate != null
+        ? formatDate!(d)
+        : '${d.year.toString().padLeft(4, '0')}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+
+    if (text.contains('前天')) return ParsedDate(fmt(base.subtract(const Duration(days: 2))), null);
+    if (text.contains('昨天')) return ParsedDate(fmt(base.subtract(const Duration(days: 1))), null);
+    if (text.contains('今天') || text.contains('今日')) return ParsedDate(fmt(base), null);
+
+    const weekdays = <String, int>{
+      '周一': 1, '周二': 2, '周三': 3, '周四': 4, '周五': 5, '周六': 6, '周日': 7, '星期天': 7,
+    };
+    final weekRe = RegExp(r'(上)?(周[一二三四五六日]|星期天)');
+    final m = weekRe.firstMatch(text);
+    if (m != null) {
+      final target = weekdays[m.group(2)]!;
+      final current = base.weekday;
+      var delta = target - current;
+      if (m.group(1) != null) delta -= 7; // 上周 -> previous week
+      return ParsedDate(fmt(base.add(Duration(days: delta))), null);
+    }
+    return ParsedDate(null, null);
+  }
+
   String _hash(String s) {
     var h = 0;
     for (final c in s.codeUnits) {

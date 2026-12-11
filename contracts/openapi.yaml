@@ -1,13 +1,22 @@
 openapi: 3.1.0
 info:
   title: Neo Personal Ledger API
-  version: 0.1.0
+  version: 0.2.0
   x-contract-status: implemented
   description: |
     Contract for the optional cloud sync/report surface of Neo. The Flutter clients
     operate offline-first by default (see ADR-001); this API is a reserved, optional
     authority that becomes active only when cloud sync is explicitly enabled.
     Amounts are integers in minor currency units. Every response carries trace_id.
+
+    Auth (C-4): bearer tokens are OIDC access tokens. The issuer/client/scope values
+    are deployment configuration, delivered via the composition root; this contract
+    does not hardcode a provider. 401 = unauthenticated; 403 = authenticated but
+    not permitted (reserved until roles exist). Token renewal is performed with the
+    OIDC provider; the server validates signature, issuer, audience and expiry.
+
+    0.2.0 is additive: date/attachment fields on drafts, allow_llm opt-in, category
+    catalog, conflict resolution, 403/503 responses, client trace id header.
 servers:
   - url: http://127.0.0.1:8080
     description: Local development / replay only
@@ -33,6 +42,8 @@ paths:
       security:
         - bearerAuth: []
       x-idempotency: safe
+      parameters:
+        - $ref: '#/components/parameters/TraceIdHeader'
       requestBody:
         required: true
         content:
@@ -109,6 +120,7 @@ paths:
         - bearerAuth: []
       x-idempotency: safe
       parameters:
+        - $ref: '#/components/parameters/TraceIdHeader'
         - name: month
           in: query
           required: true
@@ -178,6 +190,7 @@ paths:
         the previously accepted result for duplicates; a 409 indicates a real conflict that
         requires user resolution.
       parameters:
+        - $ref: '#/components/parameters/TraceIdHeader'
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
         required: true
@@ -256,6 +269,7 @@ paths:
         - bearerAuth: []
       x-idempotency: safe
       parameters:
+        - $ref: '#/components/parameters/TraceIdHeader'
         - name: cursor
           in: query
           required: false
@@ -308,6 +322,132 @@ paths:
                     category: input
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/DependencyUnavailable'
+  /v1/categories:
+    get:
+      operationId: listCategories
+      summary: List the controlled category catalog
+      description: >-
+        C-9: authoritative category list for the rule parser and classic
+        (major -> sub) entry mode. IDs are stable; a new category is additive.
+      security:
+        - bearerAuth: []
+      x-idempotency: safe
+      parameters:
+        - $ref: '#/components/parameters/TraceIdHeader'
+      responses:
+        '200':
+          description: Category catalog
+          headers:
+            X-Trace-Id:
+              $ref: '#/components/headers/TraceId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CategoryListResponse'
+              examples:
+                success:
+                  value:
+                    trace_id: 11111111-1111-4111-8111-111111111111
+                    schema_version: 1
+                    categories:
+                      - id: food
+                        name: 餐饮
+                        parent_id: null
+                        keywords: [吃饭, 午餐, 外卖]
+                      - id: coffee
+                        name: 咖啡
+                        parent_id: food
+                        keywords: [咖啡, 拿铁, 瑞幸]
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /v1/sync/conflicts/{change_id}/resolve:
+    post:
+      operationId: resolveConflict
+      summary: Resolve a sync conflict by explicit user decision
+      description: >-
+        C-3: conflicts are never resolved silently. The client MUST pass an
+        explicit keep value chosen by the user. A resolution creates a new
+        change_id with a bumped revision; the original conflict record is
+        retained for audit (RES-4/COMPAT-1).
+      security:
+        - bearerAuth: []
+      x-idempotency: idempotency-key
+      x-unknown-outcome: >-
+        Retry with the same Idempotency-Key. A repeated resolution returns the
+        previously recorded decision; no second change is created.
+      parameters:
+        - $ref: '#/components/parameters/TraceIdHeader'
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - name: change_id
+          in: path
+          required: true
+          description: The conflicting change_id from the 409 response.
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResolveConflictRequest'
+      responses:
+        '200':
+          description: Conflict resolved; new change accepted
+          headers:
+            X-Trace-Id:
+              $ref: '#/components/headers/TraceId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResolveConflictResponse'
+              examples:
+                success:
+                  value:
+                    trace_id: 11111111-1111-4111-8111-111111111111
+                    change_id: 77777777-7777-4777-8777-777777777777
+                    keep: client
+                    resolved: true
+        '400':
+          description: Invalid resolution request
+          headers:
+            X-Trace-Id:
+              $ref: '#/components/headers/TraceId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                badKeep:
+                  value:
+                    trace_id: 11111111-1111-4111-8111-111111111111
+                    code: VALIDATION_FAILED
+                    message: keep must be server or client
+                    retryable: false
+                    category: input
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: Conflict already resolved or change_id unknown
+          headers:
+            X-Trace-Id:
+              $ref: '#/components/headers/TraceId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                stale:
+                  value:
+                    trace_id: 11111111-1111-4111-8111-111111111111
+                    code: CONFLICT_ALREADY_RESOLVED
+                    message: conflict is no longer pending
+                    retryable: false
+                    category: conflict
 components:
   securitySchemes:
     bearerAuth:
@@ -322,6 +462,16 @@ components:
         type: string
         format: uuid
   parameters:
+    TraceIdHeader:
+      name: X-Trace-Id
+      in: header
+      required: false
+      description: >-
+        C-11: client-generated trace id (UUID). The server generates one when
+        absent and always echoes it in the X-Trace-Id response header and body.
+      schema:
+        type: string
+        format: uuid
     IdempotencyKey:
       name: Idempotency-Key
       in: header
@@ -346,6 +496,25 @@ components:
                 trace_id: 11111111-1111-4111-8111-111111111111
                 code: UNAUTHENTICATED
                 message: bearer token is missing or invalid
+                retryable: false
+                category: auth
+    Forbidden:
+      description: >-
+        C-1: authenticated but lacking permission. 401 means unauthenticated;
+        403 means authenticated but not allowed. Reserved for when roles exist.
+      headers:
+        X-Trace-Id:
+          $ref: '#/components/headers/TraceId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          examples:
+            forbidden:
+              value:
+                trace_id: 11111111-1111-4111-8111-111111111111
+                code: FORBIDDEN
+                message: permission denied for this resource
                 retryable: false
                 category: auth
     DependencyUnavailable:
@@ -399,6 +568,13 @@ components:
           minLength: 1
           maxLength: 64
           description: Optional client-side category hint from recent user choice.
+        allow_llm:
+          type: boolean
+          default: false
+          description: >-
+            RES-6/C-8: LLM fallback is opt-in. When false (default) parsing is
+            rules-only, offline and free. When true, the server MAY use a
+            time-bounded, budget-capped model; output is still a DRAFT only.
     ParseDraft:
       type: object
       required: [draft_id, type, amount_minor, currency, confidence, needs_clarification, parser_version, source]
@@ -440,6 +616,17 @@ components:
         raw_text_ref:
           type: string
           description: Hash or reference to the raw text. Never the raw text itself.
+        occurred_on:
+          type: string
+          format: date
+          nullable: true
+          description: >-
+            C-2: resolved date (YYYY-MM-DD) for relative words such as 昨天,
+            computed in the request's client_timezone. Null means no date word.
+        attachment_ref:
+          type: string
+          nullable: true
+          description: "C-2: client-side reference to an attached photo. Not uploaded by this operation."
     ParseResponse:
       allOf:
         - $ref: '#/components/schemas/TraceResponse'
@@ -475,6 +662,13 @@ components:
               enum: [rule, llm]
             raw_text_ref:
               type: string
+            occurred_on:
+              type: string
+              format: date
+              nullable: true
+            attachment_ref:
+              type: string
+              nullable: true
     SummaryReport:
       allOf:
         - $ref: '#/components/schemas/TraceResponse'
@@ -576,6 +770,68 @@ components:
             cursor:
               type: string
             has_more:
+              type: boolean
+    Category:
+      type: object
+      required: [id, name, parent_id, keywords]
+      properties:
+        id:
+          type: string
+          minLength: 1
+          description: Stable category identifier used by parser and classic entry.
+        name:
+          type: string
+          minLength: 1
+        parent_id:
+          type: string
+          nullable: true
+          description: Null means a major category; otherwise the parent major id.
+        keywords:
+          type: array
+          items:
+            type: string
+    CategoryListResponse:
+      allOf:
+        - $ref: '#/components/schemas/TraceResponse'
+        - type: object
+          required: [schema_version, categories]
+          properties:
+            schema_version:
+              type: integer
+              minimum: 1
+            categories:
+              type: array
+              items:
+                $ref: '#/components/schemas/Category'
+    ResolveConflictRequest:
+      type: object
+      required: [keep]
+      properties:
+        keep:
+          type: string
+          minLength: 1
+          description: >-
+            Explicit user decision; never defaulted. The server rejects any value
+            other than server/client with 400 VALIDATION_FAILED (see bad-keep example).
+        resolved_payload:
+          type: object
+          nullable: true
+          additionalProperties: true
+          description: Required when keep=client; the client's winning payload.
+    ResolveConflictResponse:
+      allOf:
+        - $ref: '#/components/schemas/TraceResponse'
+        - type: object
+          required: [change_id, keep, resolved]
+          properties:
+            change_id:
+              type: string
+              format: uuid
+              description: The NEW change_id created for the resolution.
+            keep:
+              type: string
+              enum: [server, client]
+            resolved:
               type: boolean
     ErrorResponse:
       type: object

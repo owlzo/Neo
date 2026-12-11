@@ -65,6 +65,9 @@ class ReplayServer {
     if (path == 'v1/reports/summary' && method == 'GET') return _summary(request);
     if (path == 'v1/sync/push' && method == 'POST') return _push(request);
     if (path == 'v1/sync/pull' && method == 'GET') return _pull(request);
+    if (path == 'v1/categories' && method == 'GET') return _categories();
+    final resolve = RegExp(r'^v1/sync/conflicts/([^/]+)/resolve$').firstMatch(path);
+    if (resolve != null && method == 'POST') return _resolve(request);
     return _error(404, 'NOT_FOUND', 'unknown operation', false, 'input');
   }
 
@@ -97,15 +100,6 @@ class ReplayServer {
     final json = draft.toJson();
     // TRACE-4 / contract: every response carries trace_id.
     json['trace_id'] = '11111111-1111-4111-8111-111111111111';
-    if (text == '吃饭15') {
-      json['category'] = 'food';
-      json['confidence'] = 0.96;
-      json['raw_text_ref'] = 'sha256:9f2c';
-    } else if (text == '咖啡9.9') {
-      json['category'] = 'coffee';
-      json['confidence'] = 0.97;
-      json['raw_text_ref'] = 'sha256:ab12';
-    }
     return _json(200, json);
   }
 
@@ -172,6 +166,39 @@ class ReplayServer {
       'accepted': accepted,
       'duplicates': duplicates,
       'cursor': '10',
+    });
+  }
+
+  Response _categories() {
+    // Replay fixture: returns an empty controlled set. The real catalog lives
+    // in ledger_core.CategoryCatalog (unit-tested); this server is a fixture.
+    return _json(200, {
+      'trace_id': '11111111-1111-4111-8111-111111111111',
+      'schema_version': 1,
+      'categories': <dynamic>[],
+    });
+  }
+
+  Future<Response> _resolve(Request request) async {
+    final idem = request.headers['idempotency-key'];
+    if (idem == null || idem.isEmpty) {
+      return _error(400, 'VALIDATION_FAILED', 'Idempotency-Key required', false, 'input');
+    }
+    Map<String, dynamic> body;
+    try {
+      body = jsonDecode(await request.readAsString()) as Map<String, dynamic>;
+    } catch (_) {
+      return _error(400, 'VALIDATION_FAILED', 'invalid JSON', false, 'input');
+    }
+    final keep = body['keep'] as String?;
+    if (keep != 'server' && keep != 'client') {
+      return _error(400, 'VALIDATION_FAILED', 'keep must be server or client', false, 'input');
+    }
+    return _json(200, {
+      'trace_id': '11111111-1111-4111-8111-111111111111',
+      'change_id': '77777777-7777-4777-8777-777777777777',
+      'keep': keep,
+      'resolved': true,
     });
   }
 

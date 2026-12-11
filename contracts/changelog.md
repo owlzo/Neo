@@ -2,6 +2,35 @@
 
 All entries are appended; none are rewritten. Status transitions follow the backend-contract-producer workflow and `AGENTS.md`.
 
+## 0.2.0 — 2026-06-24 — implemented (additive)
+
+- Proposal: coding agent. Human approval of the 0.1.0 `draft -> approved` covers this additive minor.
+- Version: minor bump (additive only; no field removed/retyped, no status meaning changed).
+
+### Added / changed (answer to the client gap report C-1..C-11)
+- `ParseDraft`/`ParseResponse`: `occurred_on` (date, C-2), `attachment_ref` (C-2), real `raw_text_ref`; `parser_version` now `rule-v2`.
+- `ParseRequest`: `allow_llm` boolean, default false (C-8, RES-6).
+- `GET /v1/categories` (`listCategories`): authoritative category catalog for classic + NL entry (C-9).
+- `POST /v1/sync/conflicts/{change_id}/resolve` (`resolveConflict`): explicit user decision, idempotent, new change_id + bumped revision (C-3).
+- `403 FORBIDDEN` response component and operation-level use on resolveConflict (C-1).
+- `503 DEPENDENCY_UNAVAILABLE` on parse and pull (C-7).
+- `X-Trace-Id` request header parameter on every operation (C-11).
+- `info.description` documents OIDC auth model / 401 vs 403 boundary (C-4).
+- `ResolveConflictRequest.keep` validated at server (400) not by enum so the failure is replayable (C-5-adjacent).
+- C-6 note: callers always send `currency`; multi-currency array response deferred (documented limitation, not faked).
+
+### Ledger kernel (non-contract) changes
+- K-1: `PostingService` added (balanced entries, immutability via reversal, transfer) — 11 new tests.
+- K-5: `OutboxStore` contract added for a future SQLite adapter (same-transaction requirement made explicit).
+- Rule parser: extended categories, `昨天/前天/今天/上周X`, confidence gate fixed (amount is the critical field), attachments carried on draft.
+
+### Proof
+- `validate_contract.py` → PASS (no findings).
+- `dart analyze` + `dart test` on `ledger_core` → No issues; 26/26 tests passed.
+- `dart analyze` on `sync_server` → No issues.
+- `replay_contract.py ... --allow-mutations` → PASS: 10 passed, 0 failed, 0 not checked.
+- Scope note unchanged: `apps/sync_server` is a local in-memory replay fixture, not a production store.
+
 ## 0.1.0 — 2026-06-24 — draft
 
 - Author: coding agent (proposal)

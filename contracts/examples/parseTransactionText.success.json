@@ -18,9 +18,8 @@
       "category": "food",
       "confidence": 0.96,
       "needs_clarification": [],
-      "parser_version": "rule-v1",
-      "source": "rule",
-      "raw_text_ref": "sha256:9f2c"
+      "parser_version": "rule-v2",
+      "source": "rule"
     }
   }
 }
